@@ -2,13 +2,18 @@
 // Хранит: push-подписку телефона + настройки напоминаний, раз в минуту проверяет и шлёт уведомления.
 
 const express = require('express');
+const cors = require('cors');
 const webpush = require('web-push');
 const cron = require('node-cron');
 const fs = require('fs');
 const path = require('path');
 
 const app = express();
+app.use(cors()); // разрешаем приложению (другой сайт) обращаться к этому серверу
 app.use(express.json());
+
+// Часовой пояс, по которому считаются "9:00" и время произвольных напоминаний.
+const TIMEZONE = 'Europe/Bucharest';
 
 // ==== VAPID-ключи (публичный такой же должен быть вставлен в приложение на телефоне) ====
 const VAPID_PUBLIC = process.env.VAPID_PUBLIC || 'BNK_jC02ggcgcZ8eo85Y4AqbRBLkH5xdcinQO-zkzrXCEbybMvBh-dnXY0GVVLEI5htpNdof3DohMWFWi57TEg0';
@@ -19,37 +24,51 @@ webpush.setVapidDetails('mailto:example@example.com', VAPID_PUBLIC, VAPID_PRIVAT
 const DATA_FILE = path.join(__dirname, 'data.json');
 function loadData() {
   try { return JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')); }
-  catch (e) { return { subscription: null, waterHours: 2, lastWaterLog: null, weightDays: 7, measureDays: 28, lastWeightLog: null, lastMeasureLog: null, lastSentWater: null, lastSentWeight: null, lastSentMeasure: null }; }
+  catch (e) {
+    return {
+      subscription: null, waterHours: 2, lastWaterLog: null,
+      weightDays: 7, measureDays: 28, lastWeightLog: null, lastMeasureLog: null,
+      lastSentWater: null, lastSentWeight: null, lastSentMeasure: null,
+      customReminders: [], customLastSent: {}
+    };
+  }
 }
 function saveData(d) { fs.writeFileSync(DATA_FILE, JSON.stringify(d, null, 2)); }
 
 let data = loadData();
+if (!data.customReminders) data.customReminders = [];
+if (!data.customLastSent) data.customLastSent = {};
+
+// ==== Время в нужном часовом поясе ====
+function localParts(date) {
+  const hm = new Intl.DateTimeFormat('en-GB', { timeZone: TIMEZONE, hour: '2-digit', minute: '2-digit', hour12: false }).format(date);
+  const [h, m] = hm.split(':').map(Number);
+  const dateStr = new Intl.DateTimeFormat('en-CA', { timeZone: TIMEZONE, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+  return { h, m, dateStr };
+}
 
 // ==== API для телефона ====
 
-// Сохранить push-подписку (вызывается один раз при включении уведомлений)
 app.post('/api/subscribe', (req, res) => {
   data.subscription = req.body.subscription;
   saveData(data);
   res.json({ ok: true });
 });
 
-// Обновить настройки напоминаний (вызывается при каждом изменении в приложении)
 app.post('/api/settings', (req, res) => {
-  const { waterHours, lastWaterLog, weightDays, measureDays, lastWeightLog, lastMeasureLog } = req.body;
+  const { waterHours, lastWaterLog, weightDays, measureDays, lastWeightLog, lastMeasureLog, customReminders } = req.body;
   if (waterHours != null) data.waterHours = waterHours;
   if (lastWaterLog != null) data.lastWaterLog = lastWaterLog;
   if (weightDays != null) data.weightDays = weightDays;
   if (measureDays != null) data.measureDays = measureDays;
   if (lastWeightLog != null) data.lastWeightLog = lastWeightLog;
   if (lastMeasureLog != null) data.lastMeasureLog = lastMeasureLog;
+  if (Array.isArray(customReminders)) data.customReminders = customReminders;
   saveData(data);
   res.json({ ok: true });
 });
 
-// Для внешнего "пинга", чтобы сервер не засыпал
 app.get('/health', (req, res) => res.send('ok'));
-
 app.get('/', (req, res) => res.send('Сервер напоминаний "Мой прогресс" работает.'));
 
 // ==== Отправка уведомления ====
@@ -59,7 +78,6 @@ function sendPush(title, body) {
   webpush.sendNotification(data.subscription, payload).catch(err => {
     console.error('Push error:', err.message);
     if (err.statusCode === 410 || err.statusCode === 404) {
-      // подписка больше не действительна (например, переустановили приложение)
       data.subscription = null;
       saveData(data);
     }
@@ -69,7 +87,9 @@ function sendPush(title, body) {
 // ==== Проверка раз в минуту ====
 cron.schedule('* * * * *', () => {
   const now = new Date();
+  const { h, m, dateStr } = localParts(now);
   data = loadData();
+  if (!data.customLastSent) data.customLastSent = {};
 
   // Вода
   if (data.lastWaterLog && data.waterHours) {
@@ -81,29 +101,49 @@ cron.schedule('* * * * *', () => {
     }
   }
 
-  // Взвешивание (проверяем раз в день, в 9 утра)
-  if (now.getHours() === 9 && now.getMinutes() === 0 && data.lastWeightLog && data.weightDays) {
+  // Взвешивание — раз в день в 9:00 по местному времени
+  if (h === 9 && m === 0 && data.lastWeightLog && data.weightDays) {
     const next = new Date(data.lastWeightLog);
     next.setDate(next.getDate() + data.weightDays);
-    const today = now.toISOString().slice(0,10);
-    if (today === next.toISOString().slice(0,10) && data.lastSentWeight !== today) {
+    const nextDateStr = localParts(next).dateStr;
+    if (dateStr === nextDateStr && data.lastSentWeight !== dateStr) {
       sendPush('⚖️ Сегодня взвешивание', 'Не забудь внести вес в приложение.');
-      data.lastSentWeight = today;
+      data.lastSentWeight = dateStr;
       saveData(data);
     }
   }
 
-  // Замеры (тоже в 9 утра)
-  if (now.getHours() === 9 && now.getMinutes() === 0 && data.lastMeasureLog && data.measureDays) {
+  // Замеры — тоже в 9:00 по местному времени
+  if (h === 9 && m === 0 && data.lastMeasureLog && data.measureDays) {
     const next = new Date(data.lastMeasureLog);
     next.setDate(next.getDate() + data.measureDays);
-    const today = now.toISOString().slice(0,10);
-    if (today === next.toISOString().slice(0,10) && data.lastSentMeasure !== today) {
+    const nextDateStr = localParts(next).dateStr;
+    if (dateStr === nextDateStr && data.lastSentMeasure !== dateStr) {
       sendPush('📏 Сегодня замеры', 'Не забудь внести параметры в приложение.');
-      data.lastSentMeasure = today;
+      data.lastSentMeasure = dateStr;
       saveData(data);
     }
   }
+
+  // Произвольные напоминания (таблетки и т.п.)
+  (data.customReminders || []).forEach(r => {
+    if (r.type === 'daily') {
+      const [rh, rm] = (r.time || '09:00').split(':').map(Number);
+      if (h === rh && m === rm && data.customLastSent[r.id] !== dateStr) {
+        sendPush('💊 ' + r.name, 'Напоминание из приложения «Мой прогресс».');
+        data.customLastSent[r.id] = dateStr;
+        saveData(data);
+      }
+    } else if (r.type === 'interval' && r.lastLog && r.hours) {
+      const next = new Date(r.lastLog).getTime() + r.hours * 3600000;
+      const sentKey = 'interval_' + r.id;
+      if (now.getTime() >= next && (!data.customLastSent[sentKey] || new Date(data.customLastSent[sentKey]).getTime() < next)) {
+        sendPush('💊 ' + r.name, 'Напоминание из приложения «Мой прогресс».');
+        data.customLastSent[sentKey] = now.toISOString();
+        saveData(data);
+      }
+    }
+  });
 });
 
 const PORT = process.env.PORT || 3000;

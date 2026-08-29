@@ -8,5 +8,7 @@
   "lastMeasureLog": null,
   "lastSentWater": null,
   "lastSentWeight": null,
-  "lastSentMeasure": null
+  "lastSentMeasure": null,
+  "customReminders": [],
+  "customLastSent": {}
 }
