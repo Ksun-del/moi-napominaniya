@@ -1,0 +1,12 @@
+{
+  "subscription": null,
+  "waterHours": 2,
+  "lastWaterLog": null,
+  "weightDays": 7,
+  "measureDays": 28,
+  "lastWeightLog": null,
+  "lastMeasureLog": null,
+  "lastSentWater": null,
+  "lastSentWeight": null,
+  "lastSentMeasure": null
+}
